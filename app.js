@@ -13,6 +13,7 @@ const state = {
   searchToken: 0,
   entryToken: 0,
   dbPromise: null,
+  isComposing: false,
 };
 
 const elements = {
@@ -313,7 +314,7 @@ function renderResults(entries, query) {
 async function performSearch(rawQuery, updateHash = true) {
   const query = normalizeQuery(rawQuery);
   state.query = query;
-  elements.input.value = sanitizeInput(rawQuery);
+  if (!state.isComposing) elements.input.value = sanitizeInput(rawQuery);
   elements.clear.hidden = !elements.input.value;
   if (updateHash) updateSearchHash(query);
   if (!query) {
@@ -571,12 +572,28 @@ function route() {
 }
 
 let searchTimer;
-elements.input.addEventListener("input", () => {
+function handleCommittedInput() {
   const sanitized = sanitizeInput(elements.input.value);
   if (elements.input.value !== sanitized) elements.input.value = sanitized;
   elements.clear.hidden = !sanitized;
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => performSearch(sanitized), 180);
+}
+
+elements.input.addEventListener("compositionstart", () => {
+  state.isComposing = true;
+  window.clearTimeout(searchTimer);
+});
+elements.input.addEventListener("compositionend", () => {
+  state.isComposing = false;
+  handleCommittedInput();
+});
+elements.input.addEventListener("input", (event) => {
+  if (state.isComposing || event.isComposing) {
+    window.clearTimeout(searchTimer);
+    return;
+  }
+  handleCommittedInput();
 });
 
 elements.form.addEventListener("submit", (event) => {
