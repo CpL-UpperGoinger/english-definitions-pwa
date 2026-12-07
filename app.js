@@ -3,11 +3,17 @@
 const MAX_QUERY_LENGTH = 40;
 const MAX_RESULTS = 50;
 const ONLINE_API = "https://freedictionaryapi.com/api/v1/entries/en/";
+const GOOGLE_TRANSLATE_API = "https://translate.googleapis.com/translate_a/single";
+const MYMEMORY_TRANSLATE_API = "https://api.mymemory.translated.net/get";
 const CACHE_DB = "yingshi-dictionary-cache";
 const CACHE_STORE = "entries";
+const TRANSLATION_CACHE_KEY = "yingshi-definition-translations-v1";
+const MAX_TRANSLATION_CACHE = 200;
 const state = {
   indexCache: new Map(),
   detailCache: new Map(),
+  translationCache: new Map(),
+  translationRequests: new Map(),
   query: "",
   results: [],
   searchToken: 0,
@@ -358,6 +364,227 @@ function safeExternalUrl(value, fallbackWord) {
   return `https://en.wiktionary.org/wiki/${encodeURIComponent(fallbackWord.replace(/ /g, "_"))}`;
 }
 
+function loadTranslationCache() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TRANSLATION_CACHE_KEY) || "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return;
+    Object.entries(saved).forEach(([key, value]) => {
+      if (typeof value === "string" && value) state.translationCache.set(key, value);
+    });
+  } catch (_) {
+    // Storage can be unavailable in privacy mode; in-memory translation still works.
+  }
+}
+
+function saveTranslationCache() {
+  try {
+    const entries = Array.from(state.translationCache.entries()).slice(-MAX_TRANSLATION_CACHE);
+    localStorage.setItem(TRANSLATION_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch (_) {
+    // A successful translation should not fail because storage is full or blocked.
+  }
+}
+
+async function fetchTranslationJson(url, timeout = 12000) {
+  if (!navigator.onLine) throw new Error("offline");
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (response.status === 429) throw new Error("rate-limit");
+    if (!response.ok) throw new Error("service");
+    return await response.json();
+  } catch (error) {
+    if (error.name === "AbortError") throw new Error("timeout");
+    if (["rate-limit", "service"].includes(error.message)) throw error;
+    throw new Error("network");
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function translateWithGoogle(text) {
+  const query = new URLSearchParams({ client: "gtx", sl: "en", tl: "zh-CN", dt: "t", q: text });
+  const data = await fetchTranslationJson(`${GOOGLE_TRANSLATE_API}?${query}`);
+  const translated = Array.isArray(data?.[0])
+    ? data[0].map((part) => part?.[0] || "").join("").trim()
+    : "";
+  if (!translated) throw new Error("service");
+  return translated;
+}
+
+async function translateWithMyMemory(text) {
+  const query = new URLSearchParams({ langpair: "en|zh-CN", q: text });
+  const data = await fetchTranslationJson(`${MYMEMORY_TRANSLATE_API}?${query}`, 15000);
+  const translated = String(data?.responseData?.translatedText || "").trim();
+  if (!translated || Number(data?.responseStatus) !== 200 || /MYMEMORY WARNING/i.test(translated)) {
+    throw new Error("service");
+  }
+  return translated;
+}
+
+async function requestTranslation(text) {
+  if (!navigator.onLine) throw new Error("offline");
+  try {
+    return await translateWithGoogle(text);
+  } catch (primaryError) {
+    try {
+      return await translateWithMyMemory(text);
+    } catch (_) {
+      throw primaryError;
+    }
+  }
+}
+
+function getTranslation(key, text) {
+  if (state.translationCache.has(key)) return Promise.resolve(state.translationCache.get(key));
+  if (state.translationRequests.has(key)) return state.translationRequests.get(key);
+  const request = requestTranslation(text)
+    .then((translated) => {
+      state.translationCache.delete(key);
+      state.translationCache.set(key, translated);
+      saveTranslationCache();
+      return translated;
+    })
+    .finally(() => state.translationRequests.delete(key));
+  state.translationRequests.set(key, request);
+  return request;
+}
+
+function createTranslateIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const paths = ["M4 5h8", "M8 3v2c0 4-2 7-5 9", "M5 10c1 2 3 4 6 5", "m13 20 4-9 4 9", "M14.5 17h5"];
+  paths.forEach((data) => {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", data);
+    svg.appendChild(path);
+  });
+  return svg;
+}
+
+function setTranslateButtonState(button, status) {
+  const label = document.createElement("span");
+  button.replaceChildren();
+  button.dataset.state = status;
+  button.disabled = status === "loading";
+  if (status === "loading") {
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    label.textContent = "正在翻译…";
+    button.append(spinner, label);
+    return;
+  }
+  const labels = { idle: "译成中文", error: "重试翻译", visible: "收起中文", hidden: "显示中文" };
+  label.textContent = labels[status] || labels.idle;
+  button.append(createTranslateIcon(), label);
+}
+
+function renderTranslation(panel, translation) {
+  panel.className = "translation-result";
+  panel.replaceChildren();
+  const meta = document.createElement("div");
+  meta.className = "translation-meta";
+  const label = document.createElement("span");
+  label.className = "translation-label";
+  label.textContent = "中文释义";
+  const machine = document.createElement("span");
+  machine.className = "machine-label";
+  machine.textContent = "机器翻译 · 仅供参考";
+  const text = document.createElement("p");
+  text.className = "translation-text";
+  text.textContent = translation;
+  meta.append(label, machine);
+  panel.append(meta, text);
+  panel.hidden = false;
+}
+
+function renderTranslationError(panel, error) {
+  const messages = {
+    offline: "当前处于离线状态，联网后即可翻译。",
+    timeout: "翻译请求超时，请检查网络后点击“重试翻译”。",
+    "rate-limit": "翻译请求过于频繁，请稍后再试。",
+  };
+  panel.className = "translation-result is-error";
+  panel.replaceChildren();
+  const text = document.createElement("p");
+  text.className = "translation-text";
+  text.textContent = messages[error.message] || "暂时无法翻译，请检查网络后点击“重试翻译”。";
+  panel.appendChild(text);
+  panel.hidden = false;
+}
+
+function createDefinitionItem(entry, meaningIndex, definition, definitionIndex) {
+  const item = document.createElement("li");
+  const text = document.createElement("p");
+  text.className = "definition";
+  text.textContent = definition.t;
+
+  const key = `${entry.w}:${meaningIndex}:${definitionIndex}`;
+  const actions = document.createElement("div");
+  actions.className = "definition-actions";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "translate-button";
+  const panelId = `translation-${meaningIndex}-${definitionIndex}`;
+  button.setAttribute("aria-controls", panelId);
+  button.setAttribute("aria-expanded", "false");
+  setTranslateButtonState(button, state.translationCache.has(key) ? "hidden" : "idle");
+  actions.appendChild(button);
+
+  const panel = document.createElement("div");
+  panel.id = panelId;
+  panel.className = "translation-result";
+  panel.setAttribute("role", "status");
+  panel.setAttribute("aria-live", "polite");
+  panel.hidden = true;
+
+  button.addEventListener("click", async () => {
+    if (state.translationCache.has(key)) {
+      if (panel.hidden) {
+        renderTranslation(panel, state.translationCache.get(key));
+        button.setAttribute("aria-expanded", "true");
+        setTranslateButtonState(button, "visible");
+      } else {
+        panel.hidden = true;
+        button.setAttribute("aria-expanded", "false");
+        setTranslateButtonState(button, "hidden");
+      }
+      return;
+    }
+
+    panel.hidden = true;
+    setTranslateButtonState(button, "loading");
+    button.setAttribute("aria-expanded", "false");
+    try {
+      const translated = await getTranslation(key, definition.t);
+      if (!button.isConnected) return;
+      renderTranslation(panel, translated);
+      button.setAttribute("aria-expanded", "true");
+      setTranslateButtonState(button, "visible");
+    } catch (error) {
+      if (!button.isConnected) return;
+      renderTranslationError(panel, error);
+      button.setAttribute("aria-expanded", "true");
+      setTranslateButtonState(button, "error");
+    }
+  });
+
+  item.append(text, actions, panel);
+  if (definition.e) {
+    const example = document.createElement("p");
+    example.className = "example";
+    example.textContent = definition.e;
+    item.appendChild(example);
+  }
+  return item;
+}
+
 function createEntryArticle(entry) {
   const article = document.createElement("article");
   article.className = "entry-card";
@@ -376,7 +603,7 @@ function createEntryArticle(entry) {
     header.appendChild(phonetic);
   }
   article.appendChild(header);
-  for (const meaning of entry.m || []) {
+  (entry.m || []).forEach((meaning, meaningIndex) => {
     const section = document.createElement("section");
     section.className = "sense-group";
     const heading = document.createElement("h2");
@@ -388,35 +615,26 @@ function createEntryArticle(entry) {
     heading.append(pos, count);
     const list = document.createElement("ol");
     list.className = "sense-list";
-    for (const definition of meaning.d) {
-      const item = document.createElement("li");
-      const text = document.createElement("p");
-      text.className = "definition";
-      text.textContent = definition.t;
-      item.appendChild(text);
-      if (definition.e) {
-        const example = document.createElement("p");
-        example.className = "example";
-        example.textContent = definition.e;
-        item.appendChild(example);
-      }
-      list.appendChild(item);
-    }
+    meaning.d.forEach((definition, definitionIndex) => {
+      list.appendChild(createDefinitionItem(entry, meaningIndex, definition, definitionIndex));
+    });
     section.append(heading, list);
     article.appendChild(section);
-  }
+  });
   const source = document.createElement("footer");
   source.className = "entry-source";
   const attribution = document.createElement("p");
   attribution.textContent = entry.online
     ? "释义来自 English Wiktionary，由 FreeDictionaryAPI.com 在线提供并已缓存到本浏览器；内容采用 CC BY-SA 4.0 许可。"
     : "释义来自 English Wiktionary，经 kaikki.org / Wiktextract 结构化处理；内容采用 CC BY-SA 4.0 许可。";
+  const translationAttribution = document.createElement("p");
+  translationAttribution.textContent = "中文由在线机器翻译生成，仅供参考；仅在点击“译成中文”时发送当前英文释义。";
   const link = document.createElement("a");
   link.href = safeExternalUrl(entry.u, entry.w);
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.textContent = "在 Wiktionary 查看原词条";
-  source.append(attribution, link);
+  source.append(attribution, translationAttribution, link);
   article.appendChild(source);
   return article;
 }
@@ -646,4 +864,5 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   });
 }
 
+loadTranslationCache();
 route();

@@ -1,6 +1,6 @@
 "use strict";
 
-const SHELL_CACHE = "yingshi-shell-v3";
+const SHELL_CACHE = "yingshi-shell-v4";
 const DATA_CACHE = "yingshi-data-v2";
 const APP_SHELL = [
   "./",

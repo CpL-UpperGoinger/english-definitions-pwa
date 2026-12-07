@@ -9,6 +9,14 @@ Bundled English definitions are derived from English Wiktionary and obtained in
 structured form through kaikki.org / Wiktextract. Optional user-initiated online
 lookups use FreeDictionaryAPI.com and are cached only in the current browser.
 
+Optional user-initiated definition translations send only the selected English
+definition to Google Translate, with MyMemory as a fallback. Chinese translations
+are machine-generated and cached only in the current browser via localStorage.
+No translation request is made until the user clicks the translation button.
+
+Google Translate: https://translate.google.com/
+MyMemory: https://mymemory.translated.net/
+
 Wiktionary: https://en.wiktionary.org/
 kaikki.org: https://kaikki.org/dictionary/English/index.html
 FreeDictionaryAPI.com: https://freedictionaryapi.com/
